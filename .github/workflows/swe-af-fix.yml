@@ -1,0 +1,197 @@
+name: swe-af fix
+
+# Autonomous fix loop: AgentField SWE-AF ("resolve") takes the PR's unresolved review threads
+# (from pr-af or from people), fixes the code on the PR branch, pushes, replies to and resolves
+# each thread, then this job re-runs CI and pr-af on the new commit.
+# Started by pr-af when it finds blocking issues, by the `swe-af-fix` label, or manually.
+#
+# Repo secret: OPENROUTER_API_KEY
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to fix
+        required: true
+      fix_round:
+        description: Fix round number (set by pr-af)
+        default: "1"
+      instructions:
+        description: Optional extra instructions for SWE-AF
+        default: ""
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: swe-af-fix-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write        # push fix commits to the PR branch
+  pull-requests: write   # reply to and resolve review threads
+  actions: write         # re-run CI and pr-af on the fixed commit
+
+env:
+  SWE_AF_REF: 140459d0d59db4f35d51cc4988576ceb38df0683   # Agent-Field/SWE-AF, pinned
+
+jobs:
+  fix:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'swe-af-fix'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+      FIX_ROUND: ${{ inputs.fix_round || '1' }}
+    steps:
+      - name: Collect PR and unresolved review threads
+        id: pr
+        shell: python3 {0}
+        run: |
+          import json, os, subprocess
+          repo, num = os.environ["GITHUB_REPOSITORY"], int(os.environ["PR_NUMBER"])
+          owner, name = repo.split("/")
+          pr = json.loads(subprocess.check_output(
+              ["gh", "pr", "view", str(num), "-R", repo, "--json", "url,headRefName,baseRefName,state,isCrossRepository"]))
+          if pr["state"] != "OPEN" or pr["isCrossRepository"]:
+              raise SystemExit(f"PR #{num} is not an open same-repo PR; nothing to do.")
+          query = """query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){
+            reviewThreads(first:100){nodes{id isResolved comments(first:1){nodes{databaseId path line originalLine body author{login}}}}}}}}"""
+          data = json.loads(subprocess.check_output(
+              ["gh", "api", "graphql", "-f", f"query={query}", "-F", f"o={owner}", "-F", f"n={name}", "-F", f"p={num}"]))
+          comments = []
+          for t in data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
+              if t["isResolved"] or not t["comments"]["nodes"]:
+                  continue
+              c = t["comments"]["nodes"][0]
+              comments.append({"comment_id": c["databaseId"], "thread_id": t["id"], "path": c["path"],
+                               "line": c["line"] or c["originalLine"] or 0,
+                               "author": (c.get("author") or {}).get("login", ""), "body": c["body"]})
+          print(f"PR #{num} {pr['headRefName']} -> {pr['baseRefName']}: {len(comments)} unresolved review threads")
+          with open("resolve-input.json", "w") as fh:
+              json.dump({"pr_url": pr["url"], "pr_number": num, "head_branch": pr["headRefName"],
+                         "base_branch": pr["baseRefName"], "review_comments": comments}, fh)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"head={pr['headRefName']}\nthreads={len(comments)}\n")
+
+      - name: Check out SWE-AF
+        uses: actions/checkout@v4
+        with:
+          repository: Agent-Field/SWE-AF
+          ref: ${{ env.SWE_AF_REF }}
+          path: swe-af
+
+      - name: Start AgentField control plane + SWE-AF
+        working-directory: swe-af
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          docker compose up -d --build --quiet-pull
+          for i in $(seq 1 90); do
+            if curl -sf localhost:8080/api/v1/nodes | grep -q '"id":"swe-planner"'; then echo "swe-planner registered"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::SWE-AF did not register"; docker compose logs --tail 80; exit 1
+
+      - name: Run SWE-AF resolve
+        id: resolve
+        env:
+          INSTRUCTIONS: ${{ inputs.instructions }}
+          PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+        shell: python3 {0}
+        run: |
+          import json, os, sys, time, urllib.request, urllib.error
+
+          CP = "http://localhost:8080"
+          def call(method, path, body=None):
+              req = urllib.request.Request(CP + path, method=method, headers={"Content-Type": "application/json"},
+                                           data=json.dumps(body).encode() if body is not None else None)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.loads(r.read() or b"{}")
+
+          inp = json.load(open("resolve-input.json"))
+          goal = ("Fix the problems raised in this PR's unresolved review threads, starting with the ones marked "
+                  "must-fix / blocking. Keep changes minimal and in the PR's own scope, keep the existing tests "
+                  "passing, and add regression tests for security fixes. Do not touch .github/workflows.")
+          if os.environ.get("INSTRUCTIONS"):
+              goal += "\nExtra instructions: " + os.environ["INSTRUCTIONS"]
+          inp.update({"repo_url": os.environ["PUSH_URL"], "goal": goal,
+                      "config": {"check_ci": False}})   # this job re-runs CI itself after the push
+          exec_id = call("POST", "/api/v1/execute/async/swe-planner.resolve", {"input": inp})["execution_id"]
+          print(f"execution_id={exec_id}")
+
+          start, status, details = time.time(), "", {}
+          while True:
+              time.sleep(30)
+              try:
+                  details = call("GET", f"/api/ui/v1/executions/{exec_id}/details")
+              except (urllib.error.URLError, TimeoutError) as e:
+                  print(f"poll error (retrying): {e}"); continue
+              status = details.get("status", "")
+              print(f"[{(time.time() - start) / 60:5.1f} min] {status}", flush=True)
+              if status in ("succeeded", "failed", "cancelled", "timeout"):
+                  break
+
+          with open("swe-af-execution.json", "w") as fh:
+              json.dump(details, fh, indent=2, default=str)
+          if status != "succeeded":
+              print(f"::error::SWE-AF ended with status {status}: {details.get('error')}"); sys.exit(1)
+
+          out = details.get("output_data") or details.get("result") or details.get("output") or {}
+          if isinstance(out, str):
+              out = json.loads(out)
+          rr = out.get("resolve_result") or {}
+          replies = out.get("thread_replies") or []
+          pushed = bool(rr.get("pushed"))
+          lines = ["## SWE-AF fix", "",
+                   f"PR #{inp['pr_number']} · fix round {os.environ['FIX_ROUND']} · merge with base: {out.get('merge_state')} · "
+                   f"pushed: **{pushed}** · threads resolved: {sum(1 for r in replies if r.get('resolved'))}/{len(inp['review_comments'])} · "
+                   f"{(time.time() - start) / 60:.1f} min", ""]
+          if rr.get("summary"):
+              lines += [str(rr["summary"]), ""]
+          for sha in rr.get("commit_shas") or []:
+              lines.append(f"- commit `{sha}`")
+          report = "\n".join(lines)
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(report + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"pushed={'true' if pushed else 'false'}\n")
+
+      - name: Re-run CI and pr-af on the fixed commit
+        if: steps.resolve.outputs.pushed == 'true'
+        env:
+          HEAD: ${{ steps.pr.outputs.head }}
+        run: |
+          # Pushes made with GITHUB_TOKEN do not trigger workflows, so start them explicitly.
+          gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref "$HEAD"
+          gh workflow run pr-af.yml -R "$GITHUB_REPOSITORY" -f pr_number="$PR_NUMBER" -f fix_round="$FIX_ROUND"
+          echo "Started CI on $HEAD and a new pr-af review (fix round $FIX_ROUND)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: OpenRouter spend so far
+        if: always()
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        shell: python3 {0}
+        run: |
+          import json, os, urllib.request
+          req = urllib.request.Request("https://openrouter.ai/api/v1/key",
+                                       headers={"Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"]})
+          d = json.load(urllib.request.urlopen(req, timeout=30))["data"]
+          msg = f"OpenRouter key: ${d.get('usage', 0):.2f} spent of ${d.get('limit')} limit"
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n" + msg + "\n")
+
+      - name: Upload SWE-AF result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swe-af-result
+          path: swe-af-execution.json
+          if-no-files-found: ignore
+
+      - name: SWE-AF logs on failure
+        if: failure()
+        working-directory: swe-af
+        run: docker compose logs --tail 250 swe-agent

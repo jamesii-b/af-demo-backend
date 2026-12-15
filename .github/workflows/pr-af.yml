@@ -15,6 +15,9 @@ on:
       pr_number:
         description: PR number to review
         required: true
+      fix_round:
+        description: How many SWE-AF fix rounds already ran on this PR
+        default: "0"
 
 concurrency:
   group: pr-af-${{ github.event.pull_request.number || inputs.pr_number }}
@@ -23,8 +26,12 @@ concurrency:
 permissions:
   contents: read
   pull-requests: write
+  actions: write   # to hand blocking findings to the SWE-AF fix workflow
+
+# Hand blocking findings to SWE-AF at most this many times per PR (stops endless fix/review loops).
 
 env:
+  MAX_FIX_ROUNDS: 1
   PR_AF_REF: 6668b32e1f646105bec54b6d64590b352b4444ec   # Agent-Field/pr-af, pinned
 
 jobs:
@@ -57,6 +64,7 @@ jobs:
           echo "::error::pr-af did not register with the control plane"; docker compose logs --tail 80; exit 1
 
       - name: Run review
+        id: review
         env:
           PR_URL: ${{ github.event.pull_request.html_url || format('{0}/{1}/pull/{2}', github.server_url, github.repository, inputs.pr_number) }}
         shell: python3 {0}
@@ -116,9 +124,36 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
               fh.write(report + "\n")
 
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"blocking={summary.get('blocking_count', 0)}\n")
           if summary.get("blocking_count", 0):
               print(f"::error::pr-af marked {summary['blocking_count']} finding(s) as blocking. See the review on the PR.")
               sys.exit(1)
+
+      - name: Hand blocking findings to SWE-AF
+        if: failure() && steps.review.outputs.blocking > 0 && fromJSON(inputs.fix_round || '0') < fromJSON(env.MAX_FIX_ROUNDS)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          NEXT_ROUND: ${{ fromJSON(inputs.fix_round || '0') + 1 }}
+        run: |
+          gh workflow run swe-af-fix.yml -R "$GITHUB_REPOSITORY" -f pr_number="$PR_NUMBER" -f fix_round="$NEXT_ROUND"
+          echo "Handed PR #$PR_NUMBER to SWE-AF (fix round $NEXT_ROUND)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: OpenRouter spend so far
+        if: always()
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        shell: python3 {0}
+        run: |
+          import json, os, urllib.request
+          req = urllib.request.Request("https://openrouter.ai/api/v1/key",
+                                       headers={"Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"]})
+          d = json.load(urllib.request.urlopen(req, timeout=30))["data"]
+          msg = f"OpenRouter key: ${d.get('usage', 0):.2f} spent of ${d.get('limit')} limit"
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n" + msg + "\n")
 
       - name: Upload review result
         if: always()
