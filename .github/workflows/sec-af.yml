@@ -1,0 +1,180 @@
+name: sec-af audit
+
+# Whole-repo security audit by AgentField sec-af (hunters find, provers try to disprove).
+# Runs the AgentField control plane + sec-af in Docker on the runner; LLM via OpenRouter.
+# Results go to Security > Code scanning (SARIF) and to this run's summary.
+#
+# Repo secret: OPENROUTER_API_KEY
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 1"   # Mondays 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Branch, tag or SHA to audit
+        default: main
+      depth:
+        description: quick | standard | thorough
+        default: standard
+
+concurrency:
+  group: sec-af-${{ inputs.target_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+env:
+  SEC_AF_REF: 224571cef68eeafa0c2e674666e5b79fdb29b26a   # Agent-Field/sec-af, pinned
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out code to audit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_ref || github.sha }}
+          path: target
+
+      - name: Check out sec-af
+        uses: actions/checkout@v4
+        with:
+          repository: Agent-Field/sec-af
+          ref: ${{ env.SEC_AF_REF }}
+          path: sec-af
+
+      - name: Start AgentField control plane + sec-af
+        working-directory: sec-af
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          # Mount the checked-out code into the sec-af container (sec-af accepts a local path as repo_url).
+          cat > docker-compose.scan.yml <<EOF
+          services:
+            sec-af:
+              volumes:
+                - ${GITHUB_WORKSPACE}/target:/scan
+          EOF
+          docker compose -f docker-compose.yml -f docker-compose.scan.yml up -d --build --quiet-pull
+          for i in $(seq 1 60); do
+            if curl -sf localhost:8080/api/v1/nodes | grep -q '"id":"sec-af"'; then echo "sec-af registered"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::sec-af did not register"; docker compose logs --tail 80; exit 1
+
+      - name: Run audit
+        id: audit
+        env:
+          DEPTH: ${{ inputs.depth || 'standard' }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys, time, urllib.request, urllib.error
+
+          CP = "http://localhost:8080"
+          def call(method, path, body=None):
+              req = urllib.request.Request(CP + path, method=method, headers={"Content-Type": "application/json"},
+                                           data=json.dumps(body).encode() if body is not None else None)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.loads(r.read() or b"{}")
+
+          exec_id = call("POST", "/api/v1/execute/async/sec-af.audit", {"input": {
+              "repo_url": "/scan", "depth": os.environ["DEPTH"], "max_cost_usd": 3.0,
+              "output_formats": ["json", "sarif"]}})["execution_id"]
+          print(f"execution_id={exec_id}")
+
+          start, status, details = time.time(), "", {}
+          while True:
+              time.sleep(20)
+              try:
+                  details = call("GET", f"/api/ui/v1/executions/{exec_id}/details")
+              except (urllib.error.URLError, TimeoutError) as e:
+                  print(f"poll error (retrying): {e}"); continue
+              status = details.get("status", "")
+              print(f"[{(time.time() - start) / 60:5.1f} min] {status}", flush=True)
+              if status in ("succeeded", "failed", "cancelled", "timeout"):
+                  break
+
+          with open("sec-af-execution.json", "w") as fh:
+              json.dump(details, fh, indent=2, default=str)
+          if status != "succeeded":
+              print(f"::error::sec-af ended with status {status}: {details.get('error')}"); sys.exit(1)
+
+          result = details.get("output_data") or details.get("result") or details.get("output") or {}
+          if isinstance(result, str):
+              result = json.loads(result)
+          if result.get("sarif"):
+              with open("sec-af.sarif", "w") as fh:
+                  fh.write(result["sarif"])
+
+          findings = result.get("findings") or []
+          lines = ["## sec-af audit", "",
+                   f"{len(findings)} verified findings (from {result.get('total_raw_findings', '?')} raw) · "
+                   f"confirmed {result.get('confirmed', 0)} · likely {result.get('likely', 0)} · "
+                   f"inconclusive {result.get('inconclusive', 0)} · rejected as not exploitable {result.get('not_exploitable', 0)} · "
+                   f"{result.get('agent_invocations', 0)} agent calls · {result.get('duration_seconds', 0) / 60:.1f} min", "",
+                   "| Severity | Verdict | CWE | Finding | Location |", "|---|---|---|---|---|"]
+          for f in findings:
+              loc = f.get("location") or {}
+              path = loc.get("file_path") or f.get("file_path") or ""
+              line = loc.get("start_line") or f.get("line") or ""
+              lines.append(f"| {f.get('severity')} | {f.get('verdict')} | {f.get('cwe_id', '')} | {f.get('title')} | `{path}:{line}` |")
+          for c in result.get("attack_chains") or []:
+              lines.append(f"\n**Attack chain:** {c.get('title') or c.get('description', '')}")
+          report = "\n".join(lines)
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(report + "\n")
+
+      - name: Resolve audited commit
+        id: target
+        run: |
+          echo "sha=$(git -C target rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          ref="${{ inputs.target_ref || github.ref_name }}"
+          case "$ref" in refs/*) ;; *) git -C target ls-remote --exit-code --heads origin "$ref" >/dev/null 2>&1 && ref="refs/heads/$ref" || ref="${{ github.ref }}";; esac
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Upload SARIF to code scanning
+        if: hashFiles('sec-af.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: sec-af.sarif
+          category: sec-af
+          ref: ${{ steps.target.outputs.ref }}
+          sha: ${{ steps.target.outputs.sha }}
+
+      - name: OpenRouter spend so far
+        if: always()
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        shell: python3 {0}
+        run: |
+          import json, os, urllib.request
+          req = urllib.request.Request("https://openrouter.ai/api/v1/key",
+                                       headers={"Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"]})
+          d = json.load(urllib.request.urlopen(req, timeout=30))["data"]
+          msg = f"OpenRouter key: ${d.get('usage', 0):.2f} spent of ${d.get('limit')} limit"
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n" + msg + "\n")
+
+      - name: Upload audit result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sec-af-result
+          path: |
+            sec-af-execution.json
+            sec-af.sarif
+          if-no-files-found: ignore
+
+      - name: sec-af logs on failure
+        if: failure()
+        working-directory: sec-af
+        run: docker compose logs --tail 200 sec-af

@@ -1,0 +1,169 @@
+name: pr-af review
+
+# AI code review by AgentField pr-af, fully inside this job:
+# the AgentField control plane and the pr-af agent run as Docker containers on the runner,
+# the LLM is reached through OpenRouter. pr-af posts an inline PR review with suggested fixes;
+# this job fails when pr-af marks findings as blocking, so it can be used as a merge gate.
+#
+# Repo secret: OPENROUTER_API_KEY
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to review
+        required: true
+      fix_round:
+        description: How many SWE-AF fix rounds already ran on this PR
+        default: "0"
+
+concurrency:
+  group: pr-af-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: write   # to hand blocking findings to the SWE-AF fix workflow
+
+# Hand blocking findings to SWE-AF at most this many times per PR (stops endless fix/review loops).
+
+env:
+  MAX_FIX_ROUNDS: 1
+  PR_AF_REF: 6668b32e1f646105bec54b6d64590b352b4444ec   # Agent-Field/pr-af, pinned
+
+jobs:
+  review:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out pr-af
+        uses: actions/checkout@v4
+        with:
+          repository: Agent-Field/pr-af
+          ref: ${{ env.PR_AF_REF }}
+          path: pr-af
+
+      - name: Start AgentField control plane + pr-af
+        working-directory: pr-af
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          PR_AF_MODEL: deepseek/deepseek-v4-flash-0731
+          PR_AF_MAX_COST_USD: "2"
+          PR_AF_MAX_DURATION_SECONDS: "4500"
+        run: |
+          docker compose up -d --build --quiet-pull
+          for i in $(seq 1 60); do
+            if curl -sf localhost:8080/api/v1/nodes | grep -q '"id":"pr-af"'; then echo "pr-af registered"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::pr-af did not register with the control plane"; docker compose logs --tail 80; exit 1
+
+      - name: Run review
+        id: review
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url || format('{0}/{1}/pull/{2}', github.server_url, github.repository, inputs.pr_number) }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys, time, urllib.request, urllib.error
+
+          CP = "http://localhost:8080"
+
+          def call(method, path, body=None):
+              req = urllib.request.Request(CP + path, method=method,
+                                           headers={"Content-Type": "application/json"},
+                                           data=json.dumps(body).encode() if body is not None else None)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.loads(r.read() or b"{}")
+
+          pr_url = os.environ["PR_URL"]
+          print(f"Reviewing {pr_url}")
+          exec_id = call("POST", "/api/v1/execute/async/pr-af.review",
+                         {"input": {"pr_url": pr_url, "depth": "auto", "dry_run": False}})["execution_id"]
+          print(f"execution_id={exec_id}")
+
+          start, status, details = time.time(), "", {}
+          while True:
+              time.sleep(20)
+              try:
+                  details = call("GET", f"/api/ui/v1/executions/{exec_id}/details")
+              except (urllib.error.URLError, TimeoutError) as e:
+                  print(f"poll error (retrying): {e}")
+                  continue
+              status = details.get("status", "")
+              print(f"[{(time.time() - start) / 60:5.1f} min] {status}", flush=True)
+              if status in ("succeeded", "failed", "cancelled", "timeout"):
+                  break
+
+          with open("pr-af-execution.json", "w") as fh:
+              json.dump(details, fh, indent=2, default=str)
+          if status != "succeeded":
+              print(f"::error::pr-af review ended with status {status}: {details.get('error')}")
+              sys.exit(1)
+
+          result = details.get("output_data") or details.get("result") or details.get("output") or {}
+          if isinstance(result, str):
+              result = json.loads(result)
+          summary, findings = result.get("summary") or {}, result.get("findings") or []
+
+          lines = ["## pr-af review", "",
+                   f"{summary.get('total_findings', len(findings))} findings · "
+                   f"{summary.get('blocking_count', 0)} blocking · "
+                   f"${summary.get('cost_usd', 0):.3f} · {summary.get('duration_seconds', 0) / 60:.1f} min · "
+                   f"verdict: **{(result.get('review') or {}).get('event', '?')}**", "",
+                   "| Severity | Blocking | Finding | Location |", "|---|---|---|---|"]
+          for f in sorted(findings, key=lambda f: -f.get("score", 0)):
+              lines.append(f"| {f.get('severity')} | {'yes' if f.get('blocking') else ''} | {f.get('title')} "
+                           f"| `{f.get('file_path')}:{f.get('line_start')}` |")
+          report = "\n".join(lines)
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(report + "\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"blocking={summary.get('blocking_count', 0)}\n")
+          if summary.get("blocking_count", 0):
+              print(f"::error::pr-af marked {summary['blocking_count']} finding(s) as blocking. See the review on the PR.")
+              sys.exit(1)
+
+      - name: Hand blocking findings to SWE-AF
+        if: failure() && steps.review.outputs.blocking > 0 && fromJSON(inputs.fix_round || '0') < fromJSON(env.MAX_FIX_ROUNDS)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          NEXT_ROUND: ${{ fromJSON(inputs.fix_round || '0') + 1 }}
+        run: |
+          gh workflow run swe-af-fix.yml -R "$GITHUB_REPOSITORY" -f pr_number="$PR_NUMBER" -f fix_round="$NEXT_ROUND"
+          echo "Handed PR #$PR_NUMBER to SWE-AF (fix round $NEXT_ROUND)." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: OpenRouter spend so far
+        if: always()
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        shell: python3 {0}
+        run: |
+          import json, os, urllib.request
+          req = urllib.request.Request("https://openrouter.ai/api/v1/key",
+                                       headers={"Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"]})
+          d = json.load(urllib.request.urlopen(req, timeout=30))["data"]
+          msg = f"OpenRouter key: ${d.get('usage', 0):.2f} spent of ${d.get('limit')} limit"
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n" + msg + "\n")
+
+      - name: Upload review result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-af-result
+          path: pr-af-execution.json
+          if-no-files-found: ignore
+
+      - name: pr-af logs on failure
+        if: failure()
+        working-directory: pr-af
+        run: docker compose logs --tail 200 pr-af

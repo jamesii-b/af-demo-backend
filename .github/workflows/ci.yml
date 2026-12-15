@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:   # lets automation (e.g. the SWE-AF fix job) re-run CI on a branch
 
 permissions:
   contents: read
