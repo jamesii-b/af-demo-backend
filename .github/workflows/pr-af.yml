@@ -131,14 +131,19 @@ jobs:
               sys.exit(1)
 
       - name: Hand blocking findings to SWE-AF
-        if: failure() && steps.review.outputs.blocking > 0 && fromJSON(inputs.fix_round || '0') < fromJSON(env.MAX_FIX_ROUNDS)
+        if: failure() && steps.review.outputs.blocking > 0
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
-          NEXT_ROUND: ${{ fromJSON(inputs.fix_round || '0') + 1 }}
+          ROUND: ${{ inputs.fix_round || '0' }}
         run: |
-          gh workflow run swe-af-fix.yml -R "$GITHUB_REPOSITORY" -f pr_number="$PR_NUMBER" -f fix_round="$NEXT_ROUND"
-          echo "Handed PR #$PR_NUMBER to SWE-AF (fix round $NEXT_ROUND)." | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$ROUND" -ge "$MAX_FIX_ROUNDS" ]; then
+            echo "SWE-AF already ran $ROUND fix round(s) on this PR; leaving the rest to a human." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          next=$((ROUND + 1))
+          gh workflow run swe-af-fix.yml -R "$GITHUB_REPOSITORY" -f pr_number="$PR_NUMBER" -f fix_round="$next"
+          echo "Handed PR #$PR_NUMBER to SWE-AF (fix round $next)." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: OpenRouter spend so far
         if: always()
