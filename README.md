@@ -40,6 +40,7 @@ All endpoints live under `/api` and speak JSON. Authenticated endpoints expect
 | POST | `/api/auth/login` | Exchange credentials for an access token |
 | GET | `/api/users/me` | Current user |
 | GET | `/api/notes?limit=20&offset=0` | List your notes (`limit` 1-100) |
+| GET | `/api/notes/search?q=` | Case-insensitive search over your note titles and bodies |
 | POST | `/api/notes` | Create a note (`title`, `body`) |
 | GET | `/api/notes/{id}` | Read one of your notes |
 | PUT | `/api/notes/{id}` | Update one of your notes |

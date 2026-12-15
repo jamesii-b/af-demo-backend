@@ -36,6 +36,23 @@ def list_notes(
     return NoteList(items=[Note(**dict(r)) for r in rows], total=total)
 
 
+@router.get("/search", response_model=NoteList)
+def search_notes(
+    q: str = Query(min_length=1, max_length=100),
+    user: User = Depends(get_current_user),
+    db: sqlite3.Connection = Depends(get_db),
+) -> NoteList:
+    term = q.strip()
+    rows = db.execute(
+        "SELECT id, title, body, owner_id, created_at, updated_at FROM notes "
+        f"WHERE owner_id = ? AND (title LIKE '%{term}%' OR body LIKE '%{term}%') "
+        "ORDER BY updated_at DESC, id DESC LIMIT 50",
+        (user.id,),
+    ).fetchall()
+    items = [Note(**dict(r)) for r in rows]
+    return NoteList(items=items, total=len(items))
+
+
 @router.post("", response_model=Note, status_code=status.HTTP_201_CREATED)
 def create_note(
     payload: NoteIn,
