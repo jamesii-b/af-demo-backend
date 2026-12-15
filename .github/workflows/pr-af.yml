@@ -31,6 +31,10 @@ permissions:
 # Hand blocking findings to SWE-AF at most this many times per PR (stops endless fix/review loops).
 
 env:
+  # Model for every agent. Set the repo variable AF_MODEL (e.g. z-ai/glm-5.3:free) to switch;
+  # a model ending in :free also turns on the free-tier throttling below.
+  AF_MODEL: ${{ vars.AF_MODEL || 'deepseek/deepseek-v4-flash-0731' }}
+  AF_REPOS: jamesii-b/af-demo-backend jamesii-b/af-demo-frontend
   MAX_FIX_ROUNDS: 1
   PR_AF_REF: 6668b32e1f646105bec54b6d64590b352b4444ec   # Agent-Field/pr-af, pinned
 
@@ -38,8 +42,28 @@ jobs:
   review:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 360
     steps:
+      - name: Wait for a free-model slot (one AgentField run at a time)
+        if: endsWith(env.AF_MODEL, ':free')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Free OpenRouter models allow ~20 requests/min per account, so AgentField runs in
+          # both demo repos take turns, oldest first.
+          me=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          while :; do
+            older=0
+            for repo in $AF_REPOS; do
+              n=$(gh api "repos/$repo/actions/runs?per_page=60" --jq "[.workflow_runs[] | select(.status != \"completed\")
+                  | select(.name == \"pr-af review\" or .name == \"sec-af audit\" or .name == \"swe-af fix\")
+                  | select(.created_at < \"$me\")] | length" 2>/dev/null || echo 0)
+              older=$((older + ${n:-0}))
+            done
+            [ "$older" -eq 0 ] && break
+            echo "$(date -u +%H:%M) waiting for $older earlier AgentField run(s)"; sleep 60
+          done
+
       - name: Check out pr-af
         uses: actions/checkout@v4
         with:
@@ -52,11 +76,20 @@ jobs:
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GH_TOKEN: ${{ github.token }}
-          PR_AF_MODEL: deepseek/deepseek-v4-flash-0731
+          PR_AF_MODEL: ${{ env.AF_MODEL }}
           PR_AF_MAX_COST_USD: "2"
           PR_AF_MAX_DURATION_SECONDS: "4500"
         run: |
-          docker compose up -d --build --quiet-pull
+          # Longer LLM retry backoff, so free-tier 429s are waited out instead of failing the run.
+          cat > docker-compose.ci.yml <<'EOF'
+          services:
+            pr-af:
+              environment:
+                - PR_AF_AI_MAX_RETRIES=8
+                - PR_AF_AI_INITIAL_BACKOFF_SECONDS=5
+                - PR_AF_AI_MAX_BACKOFF_SECONDS=60
+          EOF
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build --quiet-pull
           for i in $(seq 1 60); do
             if curl -sf localhost:8080/api/v1/nodes | grep -q '"id":"pr-af"'; then echo "pr-af registered"; exit 0; fi
             sleep 5
@@ -83,7 +116,9 @@ jobs:
           pr_url = os.environ["PR_URL"]
           print(f"Reviewing {pr_url}")
           exec_id = call("POST", "/api/v1/execute/async/pr-af.review",
-                         {"input": {"pr_url": pr_url, "depth": "auto", "dry_run": False}})["execution_id"]
+                         {"input": {"pr_url": pr_url, "dry_run": False, **(
+                             {"depth": "quick", "max_concurrent_reviewers": 1, "max_concurrent_agents": 2}
+                             if os.environ["AF_MODEL"].endswith(":free") else {"depth": "auto"})}})["execution_id"]
           print(f"execution_id={exec_id}")
 
           start, status, details = time.time(), "", {}
@@ -171,4 +206,4 @@ jobs:
       - name: pr-af logs on failure
         if: failure()
         working-directory: pr-af
-        run: docker compose logs --tail 200 pr-af
+        run: docker compose -f docker-compose.yml -f docker-compose.ci.yml logs --tail 200 pr-af

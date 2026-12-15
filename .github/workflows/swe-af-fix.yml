@@ -32,18 +32,42 @@ permissions:
   actions: write         # re-run CI and pr-af on the fixed commit
 
 env:
+  # Model for every agent. Set the repo variable AF_MODEL (e.g. z-ai/glm-5.3:free) to switch;
+  # a model ending in :free also turns on the free-tier throttling below.
+  AF_MODEL: ${{ vars.AF_MODEL || 'deepseek/deepseek-v4-flash-0731' }}
+  AF_REPOS: jamesii-b/af-demo-backend jamesii-b/af-demo-frontend
   SWE_AF_REF: 140459d0d59db4f35d51cc4988576ceb38df0683   # Agent-Field/SWE-AF, pinned
 
 jobs:
   fix:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'swe-af-fix'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
       FIX_ROUND: ${{ inputs.fix_round || '1' }}
     steps:
+      - name: Wait for a free-model slot (one AgentField run at a time)
+        if: endsWith(env.AF_MODEL, ':free')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Free OpenRouter models allow ~20 requests/min per account, so AgentField runs in
+          # both demo repos take turns, oldest first.
+          me=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          while :; do
+            older=0
+            for repo in $AF_REPOS; do
+              n=$(gh api "repos/$repo/actions/runs?per_page=60" --jq "[.workflow_runs[] | select(.status != \"completed\")
+                  | select(.name == \"pr-af review\" or .name == \"sec-af audit\" or .name == \"swe-af fix\")
+                  | select(.created_at < \"$me\")] | length" 2>/dev/null || echo 0)
+              older=$((older + ${n:-0}))
+            done
+            [ "$older" -eq 0 ] && break
+            echo "$(date -u +%H:%M) waiting for $older earlier AgentField run(s)"; sleep 60
+          done
+
       - name: Collect PR and unresolved review threads
         id: pr
         shell: python3 {0}
@@ -86,6 +110,7 @@ jobs:
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
+          touch .env   # SWE-AF's compose file requires it; all settings come from the environment
           docker compose up -d --build --quiet-pull
           for i in $(seq 1 90); do
             if curl -sf localhost:8080/api/v1/nodes | grep -q '"id":"swe-planner"'; then echo "swe-planner registered"; exit 0; fi
@@ -116,7 +141,9 @@ jobs:
           if os.environ.get("INSTRUCTIONS"):
               goal += "\nExtra instructions: " + os.environ["INSTRUCTIONS"]
           inp.update({"repo_url": os.environ["PUSH_URL"], "goal": goal,
-                      "config": {"check_ci": False}})   # this job re-runs CI itself after the push
+                      "config": {"check_ci": False,
+                                 # SWE-AF's aforge runtime takes openrouter/-prefixed model ids
+                                 "models": {"default": "openrouter/" + os.environ["AF_MODEL"]}}})   # this job re-runs CI itself after the push
           exec_id = call("POST", "/api/v1/execute/async/swe-planner.resolve", {"input": inp})["execution_id"]
           print(f"execution_id={exec_id}")
 

@@ -9,6 +9,7 @@ name: sec-af audit
 on:
   push:
     branches: [main]
+    paths-ignore: [".github/**"]   # workflow-only changes need no new audit
   schedule:
     - cron: "0 3 * * 1"   # Mondays 03:00 UTC
   workflow_dispatch:
@@ -30,13 +31,37 @@ permissions:
   actions: read
 
 env:
+  # Model for every agent. Set the repo variable AF_MODEL (e.g. z-ai/glm-5.3:free) to switch;
+  # a model ending in :free also turns on the free-tier throttling below.
+  AF_MODEL: ${{ vars.AF_MODEL || 'deepseek/deepseek-v4-flash-0731' }}
+  AF_REPOS: jamesii-b/af-demo-backend jamesii-b/af-demo-frontend
   SEC_AF_REF: 224571cef68eeafa0c2e674666e5b79fdb29b26a   # Agent-Field/sec-af, pinned
 
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 360
     steps:
+      - name: Wait for a free-model slot (one AgentField run at a time)
+        if: endsWith(env.AF_MODEL, ':free')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Free OpenRouter models allow ~20 requests/min per account, so AgentField runs in
+          # both demo repos take turns, oldest first.
+          me=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          while :; do
+            older=0
+            for repo in $AF_REPOS; do
+              n=$(gh api "repos/$repo/actions/runs?per_page=60" --jq "[.workflow_runs[] | select(.status != \"completed\")
+                  | select(.name == \"pr-af review\" or .name == \"sec-af audit\" or .name == \"swe-af fix\")
+                  | select(.created_at < \"$me\")] | length" 2>/dev/null || echo 0)
+              older=$((older + ${n:-0}))
+            done
+            [ "$older" -eq 0 ] && break
+            echo "$(date -u +%H:%M) waiting for $older earlier AgentField run(s)"; sleep 60
+          done
+
       - name: Check out code to audit
         uses: actions/checkout@v4
         with:
@@ -54,7 +79,11 @@ jobs:
         working-directory: sec-af
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          HARNESS_MODEL: ${{ env.AF_MODEL }}
+          AI_MODEL: ${{ env.AF_MODEL }}
         run: |
+          # sec-af runs as uid 10001 and writes scratch files next to the code.
+          chmod -R a+rwX "$GITHUB_WORKSPACE/target"
           # Mount the checked-out code into the sec-af container (sec-af accepts a local path as repo_url).
           cat > docker-compose.scan.yml <<EOF
           services:
@@ -86,7 +115,8 @@ jobs:
 
           exec_id = call("POST", "/api/v1/execute/async/sec-af.audit", {"input": {
               "repo_url": "/scan", "depth": os.environ["DEPTH"], "max_cost_usd": 3.0,
-              "output_formats": ["json", "sarif"]}})["execution_id"]
+              "output_formats": ["json", "sarif"],
+              **({"depth": "quick", "max_provers": 2} if os.environ["AF_MODEL"].endswith(":free") else {})}})["execution_id"]
           print(f"execution_id={exec_id}")
 
           start, status, details = time.time(), "", {}
